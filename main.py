@@ -46,7 +46,7 @@ def get_normals(v, f):
         
 
 @njit(cache=True)
-def print_triangle(img_mat, z_buf, py0, px0, py1, px1, py2, px2, z0, z1, z2, canvas_width, canvas_height, light: tuple):
+def print_triangle(img_mat, z_buf, py0, px0, py1, px1, py2, px2, z0, z1, z2, canvas_width, canvas_height, light: tuple, u0, v0, u1, v1, u2, v2, texture=None):
     # Знаменатель барицентрических координат для одного треугольника
     dinom = ((px0 - px2) * (py1 - py2) - (px1 - px2) * (py0 - py2))
     if dinom == 0.0:
@@ -62,6 +62,9 @@ def print_triangle(img_mat, z_buf, py0, px0, py1, px1, py2, px2, z0, z1, z2, can
     if xmax > canvas_width - 1: xmax = canvas_width - 1
     if ymax > canvas_height - 1: ymax = canvas_height - 1
 
+    Ht = texture.shape[0]
+    Wt = texture.shape[1]
+
     for y in range(ymin, ymax + 1):
         for x in range(xmin, xmax + 1):
             # Бароцентрические координаты
@@ -73,15 +76,24 @@ def print_triangle(img_mat, z_buf, py0, px0, py1, px1, py2, px2, z0, z1, z2, can
                 zpol = h0*z0 + h1*z1 + h2*z2
 
                 if zpol < z_buf[y, x]:
-                    I = -255 * (h0*light[0] + h1*light[1] + h2*light[2])
-                    if I < 0.0: I = 0.0
-                    elif I > 255.0: I = 255.0
-                    img_mat[y, x, :] = np.uint8(I)
+                    # if texture is None:
+                    #     I = -255 * (h0*light[0] + h1*light[1] + h2*light[2])
+                    #     if I < 0.0: I = 0.0
+                    #     elif I > 255.0: I = 255.0
+                    #     img_mat[y, x, :] = np.uint8(I)
+                    # else:
+                    k = -(h0*light[0] + h1*light[1] + h2*light[2])
+                    if k < 0.0: k = 0.0
+                    elif k > 1.0: k = 1.0
+                    
+                    xt = h0*u0 + h1*u1 + h2*u2
+                    yt = h0*v0 + h1*v1 + h2*v2
+                    img_mat[y, x, :] = texture[int(round(Ht * yt)), int(round(Wt * xt)), :]*k
                     z_buf[y, x] = zpol
 
 
 @njit(cache=True)
-def render_model(img_mat, z_buf, v, f, light_vector, scale, perspective, vn):
+def render_model(img_mat, z_buf, v, f, light_vector, scale, perspective, vn, ft, vt, texture=None):
     H = img_mat.shape[0]
     W = img_mat.shape[1]
 
@@ -97,6 +109,12 @@ def render_model(img_mat, z_buf, v, f, light_vector, scale, perspective, vn):
         x0, y0, z0 = v[i0, 0], v[i0, 1], v[i0, 2]
         x1, y1, z1 = v[i1, 0], v[i1, 1], v[i1, 2]
         x2, y2, z2 = v[i2, 0], v[i2, 1], v[i2, 2]
+
+        t1, t2, t3 = ft[i, 0], ft[i, 1], ft[i, 2]
+
+        u0, v0 = vt[t1, 0], 1 - vt[t1, 1]
+        u1, v1 = vt[t2, 0], 1 - vt[t2, 1]
+        u2, v2 = vt[t3, 0], 1 - vt[t3, 1]
 
         # Нормаль к треугольнику
         ax = x1 - x2; ay = y1 - y2; az = z1 - z2
@@ -138,21 +156,23 @@ def render_model(img_mat, z_buf, v, f, light_vector, scale, perspective, vn):
         light_cos2 = (nx1 * lx + ny1 * ly + nz1 * lz) / l_norm
         light_cos3 = (nx2 * lx + ny2 * ly + nz2 * lz) / l_norm
 
-
-        print_triangle(img_mat, z_buf, py0, px0, py1, px1, py2, px2, z0, z1, z2, W, H, (light_cos1, light_cos2, light_cos3))
+        print_triangle(img_mat, z_buf, py0, px0, py1, px1, py2, px2, z0, z1, z2, W, H, (light_cos1, light_cos2, light_cos3), u0, v0, u1, v1, u2, v2, texture)
 
     
 
 
 class Scene:
-    def __init__(self, filename: str | bytes | PathLike, angles = (0.0, 0.0, 0.0), scale = 1.0, t_shift = (0.0, 0.0, 0.0), light_vector = (0.0, 0.0, 1.0)):
+    def __init__(self, filename: str | bytes | PathLike, angles = (0.0, 0.0, 0.0), scale = 1.0, t_shift = (0.0, 0.0, 0.0), light_vector = (0.0, 0.0, 1.0), texture: str | bytes | PathLike = None):
         self.light_vector = np.array(light_vector, dtype=np.float64)
         self.shift = np.array(t_shift, dtype=np.float64)
         self.angles = list(angles)
         self.scale = scale
+        self.texture = np.array(Image.open(texture).convert("RGB"), dtype=np.uint8) if texture is not None else None
 
         v = [] # вершины
         f = [] # полигоны
+        ft = [] # текстурные точки для полигонов
+        vt = [] # текстурные координаты
 
         with open(filename, "r") as file:
             for s in file:
@@ -164,16 +184,25 @@ class Scene:
                 if sp[0] == "v":
                     v.append([float(sp[1]), float(sp[2]), float(sp[3])])
 
+                if sp[0] == "vt":
+                    vt.append([float(sp[1]), float(sp[2])])
+
                 if sp[0] == "f":
                     points = [int(p.split("/")[0]) - 1 for p in sp[1:]]
+                    texturepoints = [int(p.split("/")[1]) - 1 for p in sp[1:]]
                     # points = [int(sp[1].split("/")[0]) - 1, int(sp[2].split("/")[0]) - 1, int(sp[3].split("/")[0]) - 1]
                     for i in range(1, len(points) - 1):
                         f.append([points[0], points[i], points[i + 1]])
+                        ft.append([texturepoints[0], texturepoints[i], texturepoints[i + 1]])
+
+                    
 
         # Однородные numpy-массивы вместо списков списков для njit
         self.v0 = np.array(v, dtype=np.float64) # исходные вершины
         self.f = np.array(f, dtype=np.int64)
-
+        self.ft = np.array(ft, dtype=np.int64)
+        self.vt = np.array(vt, dtype=np.float64)
+        
         # Центрируем модель и вписываем в куб размером 1
         vmin = self.v0.min(axis=0)
         vmax = self.v0.max(axis=0)
@@ -214,7 +243,14 @@ class Renderer:
         self.z_buf.fill(np.inf)
         v = scene.transform_v()
         vn = scene.transform_vn()
-        render_model(self.img_mat, self.z_buf, v, scene.f, scene.light_vector, float(self.scale), self.perspective, vn)
+        render_model(
+            self.img_mat, self.z_buf, 
+            v, scene.f, 
+            scene.light_vector, 
+            float(self.scale), 
+            self.perspective, 
+            vn, 
+            scene.ft, scene.vt, scene.texture)
 
     def save_image(self, filename: str | bytes | PathLike):
         Image.fromarray(self.img_mat).save(filename)
@@ -335,8 +371,8 @@ class App:
 
 if __name__ == '__main__':
     # scene = Scene('objs\\12221_Cat_v1_l3.obj', angles=(0.0, 180.0, 0.0), scale=1.0, t_shift=(0.0, -0.057, 1.0))
-    scene = Scene('objs\\model_krol.obj', angles=(0.0, 180.0, 0.0), scale=1.0, t_shift=(0.0, 0.0, 2.0))
-    renderer = Renderer(1000, 1000, 1600, perspective=True)
+    scene = Scene('objs\\model_krol.obj', texture='objs\\bunny-atlas.jpg', angles=(0.0, 180.0, 0.0), scale=1.0, t_shift=(0.0, 0.0, 2.0))
+    renderer = Renderer(1000, 1000, 800, perspective=True)
     # renderer.render(scene)
     # renderer.save_image('imgs\\output.png')
     App(scene, renderer, 500, 500).run()
