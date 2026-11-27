@@ -7,7 +7,46 @@ from numba import njit
 
 
 @njit(cache=True)
-def print_triangle(img_mat, z_buf, py0, px0, py1, px1, py2, px2, z0, z1, z2, base_color, canvas_width, canvas_height):
+def get_normals(v, f):
+    vn = np.zeros_like(v)
+
+    for i in range(f.shape[0]):
+        i0, i1, i2 = f[i, 0], f[i, 1], f[i, 2]
+
+        x0, y0, z0 = v[i0, 0], v[i0, 1], v[i0, 2]
+        x1, y1, z1 = v[i1, 0], v[i1, 1], v[i1, 2]
+        x2, y2, z2 = v[i2, 0], v[i2, 1], v[i2, 2]
+
+        # Нормаль к треугольнику (векторное произведение двух сторон)
+        ax = x1 - x2; ay = y1 - y2; az = z1 - z2
+        bx = x1 - x0; by = y1 - y0; bz = z1 - z0
+        nx = ay * bz - az * by
+        ny = az * bx - ax * bz
+        nz = ax * by - ay * bx
+
+        # Длина вектора
+        n_len = sqrt(nx**2 + ny**2 + nz**2)
+        if n_len == 0.0:
+            continue
+
+        n_vec = np.array([nx, ny, nz], dtype=np.float64)
+        n_normalized = n_vec / n_len
+
+        vn[i0, :] += n_normalized
+        vn[i1, :] += n_normalized
+        vn[i2, :] += n_normalized
+
+    for i in range(vn.shape[0]):
+        n_len = sqrt(vn[i, 0]**2 + vn[i, 1]**2 + vn[i, 2]**2)
+        if n_len == 0.0:
+            continue
+        vn[i, :] /= n_len
+
+    return vn
+        
+
+@njit(cache=True)
+def print_triangle(img_mat, z_buf, py0, px0, py1, px1, py2, px2, z0, z1, z2, canvas_width, canvas_height, light: tuple):
     # Знаменатель барицентрических координат для одного треугольника
     dinom = ((px0 - px2) * (py1 - py2) - (px1 - px2) * (py0 - py2))
     if dinom == 0.0:
@@ -34,19 +73,22 @@ def print_triangle(img_mat, z_buf, py0, px0, py1, px1, py2, px2, z0, z1, z2, bas
                 zpol = h0*z0 + h1*z1 + h2*z2
 
                 if zpol < z_buf[y, x]:
-                    img_mat[y, x, :] = base_color
+                    I = -255 * (h0*light[0] + h1*light[1] + h2*light[2])
+                    if I < 0.0: I = 0.0
+                    elif I > 255.0: I = 255.0
+                    img_mat[y, x, :] = np.uint8(I)
                     z_buf[y, x] = zpol
 
 
 @njit(cache=True)
-def render_model(img_mat, z_buf, v, f, light_vector, scale, perspective):
+def render_model(img_mat, z_buf, v, f, light_vector, scale, perspective, vn):
     H = img_mat.shape[0]
     W = img_mat.shape[1]
 
     lx = light_vector[0]
     ly = light_vector[1]
     lz = light_vector[2]
-    l_norm = sqrt(lx * lx + ly * ly + lz * lz)
+    l_norm = sqrt(lx**2 + ly**2 + lz**2)
 
     for i in range(f.shape[0]):
         i0, i1, i2 = f[i, 0], f[i, 1], f[i, 2]
@@ -56,36 +98,50 @@ def render_model(img_mat, z_buf, v, f, light_vector, scale, perspective):
         x1, y1, z1 = v[i1, 0], v[i1, 1], v[i1, 2]
         x2, y2, z2 = v[i2, 0], v[i2, 1], v[i2, 2]
 
-        # Переводим мировые координаты в экранные
-        if perspective:
-            if z0 <= 0.0 or z1 <= 0.0 or z2 <= 0.0: 
-                continue
-            py0 = (-y0 * scale)/z0 + H/2; px0 = (x0 * scale)/z0 + W/2
-            py1 = (-y1 * scale)/z1 + H/2; px1 = (x1 * scale)/z1 + W/2
-            py2 = (-y2 * scale)/z2 + H/2; px2 = (x2 * scale)/z2 + W/2
-        else:
-            py0 = -y0 * scale + H/2; px0 = x0 * scale + W/2
-            py1 = -y1 * scale + H/2; px1 = x1 * scale + W/2
-            py2 = -y2 * scale + H/2; px2 = x2 * scale + W/2
-
-        # Нормаль к треугольнику (векторное произведение двух сторон)
+        # Нормаль к треугольнику
         ax = x1 - x2; ay = y1 - y2; az = z1 - z2
         bx = x1 - x0; by = y1 - y0; bz = z1 - z0
         nx = ay * bz - az * by
         ny = az * bx - ax * bz
         nz = ax * by - ay * bx
 
-        n_norm = sqrt(nx * nx + ny * ny + nz * nz)
-        if n_norm == 0.0:
+        # Отбраковка пустых полигонов
+        if nx == 0.0 and ny == 0.0 and nz == 0.0:
             continue
 
-        light_cos = (nx * lx + ny * ly + nz * lz) / (n_norm * l_norm)
+        # Переводим мировые координаты в экранные
+        if perspective:
+            # Отбраковка полигонов за камерой
+            if z0 <= 0.0 or z1 <= 0.0 or z2 <= 0.0: 
+                continue
+            # Отбраковка полигонов, параллельных линии камеры, при угловом обзоре
+            if nx * x0 + ny * y0 + nz * z0 >= 0.0:
+                continue
+            py0 = (-y0 * scale)/z0 + H/2; px0 = (x0 * scale)/z0 + W/2
+            py1 = (-y1 * scale)/z1 + H/2; px1 = (x1 * scale)/z1 + W/2
+            py2 = (-y2 * scale)/z2 + H/2; px2 = (x2 * scale)/z2 + W/2
+        else:
+            # Отбраковка параллельных камере полигонов
+            if nz >= 0.0:
+                continue
+            py0 = -y0 * scale + H/2; px0 = x0 * scale + W/2
+            py1 = -y1 * scale + H/2; px1 = x1 * scale + W/2
+            py2 = -y2 * scale + H/2; px2 = x2 * scale + W/2
 
-        if light_cos < 0.0:
-            color = np.uint8(-255.0 * light_cos)
-            print_triangle(img_mat, z_buf, py0, px0, py1, px1, py2, px2, z0, z1, z2, color, W, H)
+
+        nx0, ny0, nz0 = vn[i0, 0], vn[i0, 1], vn[i0, 2]
+        nx1, ny1, nz1 = vn[i1, 0], vn[i1, 1], vn[i1, 2]
+        nx2, ny2, nz2 = vn[i2, 0], vn[i2, 1], vn[i2, 2]
+
+        # Векторы вершин нормированы, делить на их длину нет смысла
+        light_cos1 = (nx0 * lx + ny0 * ly + nz0 * lz) / l_norm
+        light_cos2 = (nx1 * lx + ny1 * ly + nz1 * lz) / l_norm
+        light_cos3 = (nx2 * lx + ny2 * ly + nz2 * lz) / l_norm
 
 
+        print_triangle(img_mat, z_buf, py0, px0, py1, px1, py2, px2, z0, z1, z2, W, H, (light_cos1, light_cos2, light_cos3))
+
+    
 
 
 class Scene:
@@ -95,8 +151,8 @@ class Scene:
         self.angles = list(angles)
         self.scale = scale
 
-        v = []
-        f = []
+        v = [] # вершины
+        f = [] # полигоны
 
         with open(filename, "r") as file:
             for s in file:
@@ -121,8 +177,9 @@ class Scene:
         # Центрируем модель и вписываем в куб размером 1
         vmin = self.v0.min(axis=0)
         vmax = self.v0.max(axis=0)
-        print(vmin, vmax)
+        # print(vmin, vmax)
         self.v0 = (self.v0 - (vmin + vmax) / 2) / (vmax - vmin).max()
+        self.vn = get_normals(self.v0, self.f)
 
 
     def rotation_matrix(self):
@@ -134,10 +191,12 @@ class Scene:
 
         return Rx @ Ry @ Rz
 
-    def transform(self):
+    def transform_v(self):
         # Работаем со строкамии, поэтому матрица поворота транспонируется
         return (self.scale * self.v0) @ self.rotation_matrix().T + self.shift
-    
+
+    def transform_vn(self):
+        return self.vn @ self.rotation_matrix().T
 
 
 
@@ -153,8 +212,9 @@ class Renderer:
     def render(self, scene: Scene):
         self.img_mat.fill(0)
         self.z_buf.fill(np.inf)
-        v = scene.transform()
-        render_model(self.img_mat, self.z_buf, v, scene.f, scene.light_vector, float(self.scale), self.perspective)
+        v = scene.transform_v()
+        vn = scene.transform_vn()
+        render_model(self.img_mat, self.z_buf, v, scene.f, scene.light_vector, float(self.scale), self.perspective, vn)
 
     def save_image(self, filename: str | bytes | PathLike):
         Image.fromarray(self.img_mat).save(filename)
@@ -275,8 +335,8 @@ class App:
 
 if __name__ == '__main__':
     # scene = Scene('objs\\12221_Cat_v1_l3.obj', angles=(0.0, 180.0, 0.0), scale=1.0, t_shift=(0.0, -0.057, 1.0))
-    scene = Scene('objs\\12221_Cat_v1_l3.obj', angles=(0.0, 180.0, 0.0), scale=1.0, t_shift=(0.0, 0.0, 2.0))
-    renderer = Renderer(1000, 1000, 7000, perspective=True)
+    scene = Scene('objs\\model_krol.obj', angles=(0.0, 180.0, 0.0), scale=1.0, t_shift=(0.0, 0.0, 2.0))
+    renderer = Renderer(1000, 1000, 1600, perspective=True)
     # renderer.render(scene)
     # renderer.save_image('imgs\\output.png')
     App(scene, renderer, 500, 500).run()
